@@ -31,50 +31,109 @@ The binary will be at `target/release/catypto.exe` (Windows) or `target/release/
 
 ## Usage
 
+### Interactive TUI Mode
+
 Run the binary with no arguments to open the TUI:
 
 ```bash
 catypto
 ```
 
-### Key bindings
+Or open a vault directly:
+
+```bash
+catypto /path/to/vault.catypto
+```
+
+You can also specify a file to write logs to (preventing TUI corruption):
+
+```bash
+catypto --log debug.log
+```
+
+#### Key bindings
 
 **Menu**
 | Key | Action |
 |-----|--------|
 | `↑` / `↓` or `j` / `k` | Move selection |
 | `Enter` | Select |
-| `q` | Quit |
+| `q` / `Ctrl+C` | Quit |
 
 **Create vault**
 | Key | Action |
 |-----|--------|
 | `Tab` / `↑` / `↓` | Move between fields |
 | `←` / `→` | Change KDF profile |
-| `Enter` / `Ctrl+C` | Submit |
+| `Enter` | Advance / Submit |
 | `Esc` | Back to menu |
+| `Ctrl+C` | Quit |
 
 **Vault screen**
 | Key | Action |
 |-----|--------|
-| `a` | Add files into the vault |
-| `x` | Delete selected item |
+| `a` | Add files/folders into the vault |
+| `x` | Delete selected item (or multi-selected batch) |
 | `e` | Extract selected item |
-| `i` | Vault info |
-| `h` | Help |
-| `q` / `Esc` | Close vault |
+| `E` | Extract all items (or multi-selected batch) |
+| `Space` | Toggle multi-select selection |
+| `/` | Search/filter files in the vault |
+| `r` | Rename selected item |
+| `p` | Preview selected text file |
+| `v` | Verify vault integrity |
+| `i` | Show vault details (scrollable with `j`/`k`) |
+| `h` | View TUI help (scrollable with `j`/`k`) |
+| `q` / `Esc` | Close vault / Go back |
 
 **File picker**
 | Key | Action |
 |-----|--------|
 | `Enter` / `l` | Open directory / select file |
 | `Space` | Toggle selection (add files mode) |
-| `s` | Submit selection |
+| `s` | Submit selection / Use current directory |
 | `g` or `/` | Jump to a path |
 | `~` | Go home |
 | `h` | Go to parent directory |
 | `j` / `k` | Move up / down |
 | `Esc` | Cancel |
+
+---
+
+### Non-Interactive CLI Mode
+
+Catypto supports scripting and headless operation:
+
+```bash
+# Create a new vault
+catypto create --path vault.catypto --password-file pw.txt --name "My Safe" --kdf recommended
+
+# Add files/directories
+catypto add vault.catypto file1.txt doc_dir/
+
+# List files inside a vault
+catypto list vault.catypto
+
+# Extract files (specify --all or file IDs)
+catypto extract vault.catypto --all --dest ./out
+catypto extract vault.catypto 1 3 --dest ./out
+
+# Verify vault integrity
+catypto verify vault.catypto
+
+# Change vault password
+catypto change-password vault.catypto --password-file new_pw.txt
+```
+
+---
+
+### Configuration
+
+You can customize default options by creating a `~/.catypto.toml` configuration file:
+
+```toml
+[defaults]
+kdf = "recommended" # Options: "fast", "recommended", "max"
+```
 
 ---
 

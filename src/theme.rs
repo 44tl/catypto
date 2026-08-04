@@ -1,4 +1,5 @@
-use ratatui::style::{Color, Modifier, Style, Stylize};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::prelude::Stylize;
 pub const BG: Color = Color::Rgb(0x14, 0x12, 0x1e);
 pub const PANEL: Color = Color::Rgb(0x1e, 0x1b, 0x2e);
 pub const ORANGE: Color = Color::Rgb(0xff, 0x9f, 0x1c);

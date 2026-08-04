@@ -1,1 +1,6 @@
 /target
+*.catypto
+*.tmp
+*.bak
+.vscode/
+.idea/

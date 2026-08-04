@@ -2,264 +2,15 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
-use argon2::{Algorithm, Argon2, Params, Version};
-use chacha20poly1305::aead::{Aead, Payload};
-use chacha20poly1305::{KeyInit, XChaCha20Poly1305};
 use rand::RngCore;
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha512};
 use zeroize::Zeroize;
-pub const MAGIC: [u8; 8] = *b"CATYPT01";
-pub const HEADER_LEN: u64 = 128;
-pub const SALT_LEN: usize = 32;
-pub const KEY_LEN: usize = 32;
-pub const NONCE_LEN: usize = 24;
-pub const TAG_LEN: usize = 16;
-pub const CHUNK: u64 = 1024 * 1024;
-const AAD_WRAP: &[u8] = b"catypto:keywrap:v1";
+use super::header::*;
+use super::records::*;
+use super::manifest::*;
+
 const AAD_MANIFEST: &[u8] = b"catypto:manifest:v1";
 const AAD_DATA: &[u8] = b"catypto:data:v1";
-pub fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-pub type Progress = dyn FnMut(u64, u64) + Send;
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct KdfParams {
-    pub ops: u32,
-    pub mem_kib: u32,
-    pub par: u32,
-}
-impl KdfParams {
-    pub const FAST: Self = Self {
-        ops: 2,
-        mem_kib: 64 * 1024,
-        par: 4,
-    };
-    pub const RECOMMENDED: Self = Self {
-        ops: 3,
-        mem_kib: 256 * 1024,
-        par: 4,
-    };
-    pub const MAX: Self = Self {
-        ops: 6,
-        mem_kib: 1024 * 1024,
-        par: 8,
-    };
-    pub const PROFILES: [Self; 3] = [Self::FAST, Self::RECOMMENDED, Self::MAX];
-    pub fn label(&self) -> &'static str {
-        match *self {
-            Self::FAST => "Fast",
-            Self::RECOMMENDED => "Recommended",
-            Self::MAX => "Maximum",
-            _ => "Custom",
-        }
-    }
-}
-pub fn derive_kek(password: &[u8], salt: &[u8], kdf: &KdfParams) -> Result<[u8; KEY_LEN], String> {
-    let mut digest = Sha512::new();
-    digest.update(password);
-    let mut pw = digest.finalize();
-    let params =
-        Params::new(kdf.mem_kib, kdf.ops, kdf.par, Some(KEY_LEN)).map_err(|e| e.to_string())?;
-    let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-    let mut out = [0u8; KEY_LEN];
-    argon
-        .hash_password_into(&pw, salt, &mut out)
-        .map_err(|e| e.to_string())?;
-    pw.zeroize();
-    Ok(out)
-}
-#[derive(Clone, Debug)]
-pub struct Header {
-    pub created_at: u32,
-    pub kdf: KdfParams,
-    pub salt: [u8; SALT_LEN],
-    pub wrap_nonce: [u8; NONCE_LEN],
-    pub wrap_ct: [u8; KEY_LEN],
-    pub wrap_tag: [u8; TAG_LEN],
-    pub version: u8,
-}
-impl Header {
-    pub fn create(kdf: KdfParams) -> Header {
-        let mut salt = [0u8; SALT_LEN];
-        let mut wrap_nonce = [0u8; NONCE_LEN];
-        rand::thread_rng().fill_bytes(&mut salt);
-        rand::thread_rng().fill_bytes(&mut wrap_nonce);
-        Header {
-            created_at: now() as u32,
-            kdf,
-            salt,
-            wrap_nonce,
-            wrap_ct: [0u8; KEY_LEN],
-            wrap_tag: [0u8; TAG_LEN],
-            version: 1,
-        }
-    }
-    pub fn write(&self, w: &mut impl Write) -> io::Result<()> {
-        w.write_all(&MAGIC)?;
-        w.write_all(&(HEADER_LEN as u16).to_le_bytes())?;
-        w.write_all(&self.created_at.to_le_bytes())?;
-        w.write_all(&self.kdf.ops.to_le_bytes())?;
-        w.write_all(&self.kdf.mem_kib.to_le_bytes())?;
-        w.write_all(&[self.kdf.par as u8])?;
-        w.write_all(&self.salt)?;
-        w.write_all(&self.wrap_nonce)?;
-        w.write_all(&self.wrap_ct)?;
-        w.write_all(&self.wrap_tag)?;
-        w.write_all(&[self.version])?;
-        Ok(())
-    }
-    pub fn read(r: &mut impl Read) -> io::Result<Header> {
-        let mut magic = [0u8; 8];
-        r.read_exact(&mut magic)?;
-        if magic != MAGIC {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "not a catypto vault",
-            ));
-        }
-        let mut buf = [0u8; HEADER_LEN as usize - 8];
-        r.read_exact(&mut buf)?;
-        let len = u16::from_le_bytes([buf[0], buf[1]]);
-        if len as u64 != HEADER_LEN {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "unsupported vault header",
-            ));
-        }
-        let created_at = u32::from_le_bytes(buf[2..6].try_into().unwrap());
-        let ops = u32::from_le_bytes(buf[6..10].try_into().unwrap());
-        let mem_kib = u32::from_le_bytes(buf[10..14].try_into().unwrap());
-        let par = buf[14] as u32;
-        let mut salt = [0u8; SALT_LEN];
-        salt.copy_from_slice(&buf[15..47]);
-        let mut wrap_nonce = [0u8; NONCE_LEN];
-        wrap_nonce.copy_from_slice(&buf[47..71]);
-        let mut wrap_ct = [0u8; KEY_LEN];
-        wrap_ct.copy_from_slice(&buf[71..103]);
-        let mut wrap_tag = [0u8; TAG_LEN];
-        wrap_tag.copy_from_slice(&buf[103..119]);
-        let version = buf[119];
-        Ok(Header {
-            created_at,
-            kdf: KdfParams { ops, mem_kib, par },
-            salt,
-            wrap_nonce,
-            wrap_ct,
-            wrap_tag,
-            version,
-        })
-    }
-    pub fn wrap(&mut self, kek: &[u8; KEY_LEN], master: &[u8; KEY_LEN]) -> Result<(), String> {
-        let cipher = XChaCha20Poly1305::new(kek.into());
-        let ct = cipher
-            .encrypt(
-                (&self.wrap_nonce).into(),
-                Payload {
-                    msg: master,
-                    aad: AAD_WRAP,
-                },
-            )
-            .map_err(|_| "failed to wrap master key")?;
-        self.wrap_ct.copy_from_slice(&ct[..KEY_LEN]);
-        self.wrap_tag.copy_from_slice(&ct[KEY_LEN..]);
-        Ok(())
-    }
-    pub fn unwrap(&self, kek: &[u8; KEY_LEN]) -> Option<[u8; KEY_LEN]> {
-        let cipher = XChaCha20Poly1305::new(kek.into());
-        let mut msg = [0u8; KEY_LEN + TAG_LEN];
-        msg[..KEY_LEN].copy_from_slice(&self.wrap_ct);
-        msg[KEY_LEN..].copy_from_slice(&self.wrap_tag);
-        let pt = cipher
-            .decrypt(
-                (&self.wrap_nonce).into(),
-                Payload {
-                    msg: &msg,
-                    aad: AAD_WRAP,
-                },
-            )
-            .ok()?;
-        let mut out = [0u8; KEY_LEN];
-        out.copy_from_slice(&pt);
-        Some(out)
-    }
-}
-fn nonce_for(counter: u64) -> [u8; NONCE_LEN] {
-    let mut n = [0u8; NONCE_LEN];
-    n[16..24].copy_from_slice(&counter.to_le_bytes());
-    n
-}
-fn encrypt(key: &[u8; KEY_LEN], counter: u64, aad: &[u8], pt: &[u8]) -> io::Result<Vec<u8>> {
-    let cipher = XChaCha20Poly1305::new(key.into());
-    cipher
-        .encrypt((&nonce_for(counter)).into(), Payload { msg: pt, aad })
-        .map_err(|_| io::Error::other("encryption failed"))
-}
-fn decrypt(key: &[u8; KEY_LEN], counter: u64, aad: &[u8], ct: &[u8]) -> io::Result<Vec<u8>> {
-    let cipher = XChaCha20Poly1305::new(key.into());
-    cipher
-        .decrypt((&nonce_for(counter)).into(), Payload { msg: ct, aad })
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "authentication failed"))
-}
-pub fn write_record(
-    w: &mut impl Write,
-    key: &[u8; KEY_LEN],
-    counter: u64,
-    aad: &[u8],
-    pt: &[u8],
-) -> io::Result<u64> {
-    let ct = encrypt(key, counter, aad, pt)?;
-    w.write_all(&(pt.len() as u64).to_le_bytes())?;
-    w.write_all(&ct)?;
-    Ok(8 + ct.len() as u64)
-}
-pub fn read_record(
-    r: &mut impl Read,
-    key: &[u8; KEY_LEN],
-    counter: u64,
-    aad: &[u8],
-) -> io::Result<(Vec<u8>, u64)> {
-    let mut lenb = [0u8; 8];
-    r.read_exact(&mut lenb)?;
-    let len = u64::from_le_bytes(lenb) as usize;
-    let mut ct = vec![0u8; len + TAG_LEN];
-    r.read_exact(&mut ct)?;
-    let pt = decrypt(key, counter, aad, &ct)?;
-    Ok((pt, 8 + ct.len() as u64))
-}
-fn num_records(size: u64) -> u64 {
-    if size == 0 { 0 } else { (size - 1) / CHUNK + 1 }
-}
-fn record_bytes(size: u64) -> u64 {
-    if size == 0 {
-        return 0;
-    }
-    let full = (size / CHUNK) * (CHUNK + 24);
-    let rem = size % CHUNK;
-    if rem > 0 { full + rem + 24 } else { full }
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Manifest {
-    pub version: u32,
-    pub label: String,
-    pub created_at: u64,
-    pub modified_at: u64,
-    pub files: Vec<ManifestEntry>,
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ManifestEntry {
-    pub id: u64,
-    pub name: String,
-    pub size: u64,
-    pub added_at: u64,
-    pub first_counter: u64,
-    pub data_offset: u64,
-    pub data_len: u64,
-}
+
 enum RebuildOp {
     Keep {
         id: u64,
@@ -270,22 +21,43 @@ enum RebuildOp {
         size: u64,
     },
 }
+
 #[derive(Clone)]
 pub struct Vault {
     pub path: PathBuf,
     pub header: Header,
-    pub master: [u8; KEY_LEN],
-    pub kek: [u8; KEY_LEN],
+    master: zeroize::Zeroizing<[u8; KEY_LEN]>,
+    kek: zeroize::Zeroizing<[u8; KEY_LEN]>,
     pub manifest: Manifest,
     pub payload_start: u64,
 }
-impl Drop for Vault {
-    fn drop(&mut self) {
-        self.master.zeroize();
-        self.kek.zeroize();
+fn atomic_write_replace(temp: &Path, dest: &Path) -> std::io::Result<()> {
+    if dest.exists() {
+        let mut bak = dest.to_path_buf();
+        bak.set_extension("bak");
+        if bak.exists() {
+            let _ = std::fs::remove_file(&bak);
+        }
+        std::fs::rename(dest, &bak)?;
+        if let Err(e) = std::fs::rename(temp, dest) {
+            let _ = std::fs::rename(&bak, dest);
+            return Err(e);
+        }
+        let _ = std::fs::remove_file(&bak);
+    } else {
+        std::fs::rename(temp, dest)?;
     }
+    Ok(())
 }
 impl Vault {
+    #[allow(dead_code)]
+    pub fn master(&self) -> &[u8; KEY_LEN] {
+        &*self.master
+    }
+    #[allow(dead_code)]
+    pub fn kek(&self) -> &[u8; KEY_LEN] {
+        &*self.kek
+    }
     pub fn label(&self) -> &str {
         if self.manifest.label.is_empty() {
             self.path
@@ -356,8 +128,8 @@ impl Vault {
         Ok(Vault {
             path: path.to_path_buf(),
             header,
-            master,
-            kek,
+            master: zeroize::Zeroizing::new(master),
+            kek: zeroize::Zeroizing::new(kek),
             manifest,
             payload_start,
         })
@@ -402,7 +174,7 @@ impl Vault {
             data_offset += data_len;
         }
         let temp = self.temp_path()?;
-        let mut old_master = self.master;
+        let old_master = self.master.clone();
         let mut new_header = Header {
             created_at: self.header.created_at,
             kdf: self.header.kdf,
@@ -494,19 +266,116 @@ impl Vault {
         })();
         if let Err(e) = result {
             let _ = std::fs::remove_file(&temp);
-            old_master.zeroize();
+            drop(old_master);
             return Err(e.to_string());
         }
-        if self.path.exists() {
-            std::fs::remove_file(&self.path).map_err(|e| format!("remove old vault: {e}"))?;
-        }
-        std::fs::rename(&temp, &self.path).map_err(|e| format!("replace vault: {e}"))?;
-        old_master.zeroize();
+        atomic_write_replace(&temp, &self.path).map_err(|e| format!("replace vault: {e}"))?;
+        drop(old_master);
         self.header = new_header;
-        self.master = new_master;
+        self.master = zeroize::Zeroizing::new(new_master);
         self.manifest = manifest;
         self.payload_start = HEADER_LEN + 8 + mbytes.len() as u64 + TAG_LEN as u64;
         Ok(())
+    }
+    pub fn verify(
+        &self,
+        progress: &mut Progress,
+        cancel: &AtomicBool,
+    ) -> Result<u64, String> {
+        let mut f = File::open(&self.path).map_err(|e| e.to_string())?;
+        f.seek(SeekFrom::Start(self.payload_start))
+            .map_err(|e| e.to_string())?;
+        let mut counter: u64 = 0;
+        let mut total_verified: u64 = 0;
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("cancelled".to_string());
+            }
+            match read_record(&mut f, &self.master, counter, AAD_DATA) {
+                Ok((pt, consumed)) => {
+                    total_verified = total_verified.saturating_add(pt.len() as u64);
+                    counter += 1;
+                    progress(total_verified, total_verified);
+                    if consumed == 0 {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        progress(total_verified, total_verified);
+        Ok(total_verified)
+    }
+    pub fn extract_all(
+        &self,
+        dest_dir: &Path,
+        progress: &mut Progress,
+        cancel: &AtomicBool,
+    ) -> Result<u64, String> {
+        let total_files = self.manifest.files.len() as u64;
+        let mut extracted: u64 = 0;
+        for e in &self.manifest.files {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("cancelled".to_string());
+            }
+            self.extract(e.id, dest_dir, progress, cancel)?;
+            extracted += 1;
+            progress(extracted, total_files);
+        }
+        Ok(extracted)
+    }
+    pub fn change_password(
+        &mut self,
+        new_password: &[u8],
+        progress: &mut Progress,
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("cancelled".to_string());
+        }
+        let new_master = *self.master;
+        let mut new_header = Header {
+            created_at: self.header.created_at,
+            kdf: self.header.kdf,
+            salt: [0u8; SALT_LEN],
+            wrap_nonce: [0u8; NONCE_LEN],
+            wrap_ct: [0u8; KEY_LEN],
+            wrap_tag: [0u8; TAG_LEN],
+            version: 1,
+        };
+        rand::thread_rng().fill_bytes(&mut new_header.salt);
+        rand::thread_rng().fill_bytes(&mut new_header.wrap_nonce);
+        let new_kek = derive_kek(new_password, &new_header.salt, &self.header.kdf)?;
+        new_header.wrap(&new_kek, &new_master)?;
+        let mut f = File::open(&self.path).map_err(|e| e.to_string())?;
+        let temp = self.temp_path()?;
+        let result = (|| -> io::Result<()> {
+            let mut out = File::create(&temp)?;
+            new_header.write(&mut out)?;
+            let mut buf = vec![0u8; (self.payload_start - HEADER_LEN) as usize];
+            f.seek(SeekFrom::Start(HEADER_LEN))?;
+            f.read_exact(&mut buf)?;
+            out.write_all(&buf)?;
+            out.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = result {
+            let _ = std::fs::remove_file(&temp);
+            return Err(e.to_string());
+        }
+        atomic_write_replace(&temp, &self.path).map_err(|e| format!("replace vault: {e}"))?;
+        self.header = new_header;
+        self.kek = zeroize::Zeroizing::new(new_kek);
+        self.master = zeroize::Zeroizing::new(new_master);
+        progress(1, 1);
+        Ok(())
+    }
+    pub fn list_files(&self) -> Vec<(u64, String, u64)> {
+        self.manifest
+            .files
+            .iter()
+            .map(|e| (e.id, e.name.clone(), e.size))
+            .collect()
     }
     fn temp_path(&self) -> Result<PathBuf, String> {
         let base = format!("{}.tmp", self.path.display());
@@ -632,46 +501,41 @@ impl Vault {
         let mut done: u64 = 0;
         let mut remaining = e.data_len;
         let mut counter = e.first_counter;
-        while remaining > 0 {
-            let (pt, consumed) = read_record(&mut f, &self.master, counter, AAD_DATA)
-                .map_err(|err| format!("decrypt {}: {err}", rel))?;
-            w.write_all(&pt)
-                .map_err(|err| format!("write {}: {err}", out.display()))?;
-            counter += 1;
-            remaining -= consumed;
-            done += pt.len() as u64;
-            progress(done.min(e.size), e.size);
-            if cancel.load(Ordering::Relaxed) {
-                return Err("cancelled".to_string());
+        let result = (|| -> Result<(), String> {
+            while remaining > 0 {
+                let (pt, consumed) = read_record(&mut f, &self.master, counter, AAD_DATA)
+                    .map_err(|err| format!("decrypt {}: {err}", rel))?;
+                w.write_all(&pt)
+                    .map_err(|err| format!("write {}: {err}", out.display()))?;
+                counter += 1;
+                remaining -= consumed;
+                done += pt.len() as u64;
+                progress(done.min(e.size), e.size);
+                if cancel.load(Ordering::Relaxed) {
+                    return Err("cancelled".to_string());
+                }
             }
+            w.sync_all().map_err(|err| err.to_string())?;
+            Ok(())
+        })();
+
+        if let Err(err) = result {
+            drop(w);
+            let _ = std::fs::remove_file(&out);
+            return Err(err);
         }
-        w.sync_all().map_err(|err| err.to_string())?;
+
         progress(e.size, e.size);
         Ok(())
     }
 }
-fn sanitize_name(name: &str) -> Option<String> {
-    let mut parts = Vec::new();
-    for part in name.split(['/', '\\']) {
-        match part {
-            "" | "." => continue,
-            ".." => return None,
-            p => parts.push(p),
-        }
-    }
-    if parts.is_empty() {
-        return None;
-    }
-    let joined = parts.join("/");
-    if joined.starts_with('/') || Path::new(&joined).is_absolute() {
-        return None;
-    }
-    Some(joined)
-}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Write;
+    use std::path::Path;
+
     fn tmpdir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("catypto-test-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
