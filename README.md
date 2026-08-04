@@ -2,7 +2,7 @@
 
 **Catypto** stores your files inside a single `.catypto` encrypted container. Everything is encrypted with XChaCha20-Poly1305 (AEAD), the master key is wrapped with Argon2id, and filenames + metadata are encrypted too.
 
-<img width="1893" height="992" alt="image" src="https://github.com/user-attachments/assets/557e1998-287e-4e5e-9ca4-7f3534e706cd" />
+<img width="1878" height="967" alt="image" src="https://github.com/user-attachments/assets/8bd6de7a-f9c5-439f-b081-15ff6dcd0f3a" />
 
 ---
 
